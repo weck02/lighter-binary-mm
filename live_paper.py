@@ -307,6 +307,8 @@ def main():
     ap.add_argument("--vol-tau", type=float, default=600.0)
     ap.add_argument("--blend-start", type=float, default=90.0)
     ap.add_argument("--blend-end", type=float, default=20.0)
+    ap.add_argument("--strike-refresh", type=float, default=5.0)
+    ap.add_argument("--fair-clip", type=float, default=0.02)
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
     tags = [t.strip() for t in a.tags.split(",") if t.strip()]
@@ -330,6 +332,12 @@ def main():
     tw, ww, bw = csv.writer(tf), csv.writer(wf), csv.writer(bf)
     if new_book:
         bw.writerow(["ts_utc", "tag", "mid", "since", "px", "px_ts", "strike", "bid", "ask", "fair", "qb", "qa", "inv", "perp_mark", "perp_index", "perp_last", "perp_ts", "px_candle", "candle_ts", "basis_bp"])
+    fpath = a.prefix + "_flow.csv"
+    new_flow = not os.path.exists(fpath) or os.path.getsize(fpath) == 0
+    ff = open(fpath, "a", newline="")
+    fw = csv.writer(ff)
+    if new_flow:
+        fw.writerow(["ts_utc", "tag", "mid", "since", "trade_px", "trade_size", "taker_sells", "bid", "ask", "px", "strike"])
     last_snap = {}
     basis = {}
     fidx = {"mark": 1, "index": 2, "last": 3}[a.perp_field]
@@ -421,8 +429,16 @@ def main():
             trs = FEED.pop_trades(mid)
             since = now - start_s
             two_sided = bb > 0 and ba > 0 and ba > bb
+            if since < a.strike_refresh:
+                k2 = FEED.at(sym, dur, start_s)
+                if k2 is not None:
+                    w.strike = k2
+            if trs:
+                for rt, tp, tsz, taker_sells in trs:
+                    fw.writerow([dt.datetime.utcnow().isoformat(), tag, mid, round(rt - start_s, 2), tp, tsz, int(taker_sells), bb, ba, round(px, 4), w.strike])
+                ff.flush()
             vol = volstate[sym]
-            fraw = fair(px, w.strike, tl, vol)
+            fraw = min(1 - a.fair_clip, max(a.fair_clip, fair(px, w.strike, tl, vol)))
             if a.vol_mode == "adaptive" and two_sided and 30 < tl < end_ms / 1000 - start_s - 20 and abs(math.log(px / w.strike)) > 1e-4:
                 iv = implied_vol(px, w.strike, tl, (bb + ba) / 2)
                 if iv is not None:
