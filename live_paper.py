@@ -1,4 +1,5 @@
 import csv, math, time, argparse, logging, datetime as dt
+from statistics import NormalDist
 import requests
 
 BASE = "https://mainnet.zklighter.elliot.ai/api/v1"
@@ -17,6 +18,18 @@ def fair(s, k, tl, vol):
 
 def delta(s, k, tl, vol, h=0.001):
     return (fair(s * (1 + h), k, tl, vol) - fair(s * (1 - h), k, tl, vol)) / (2 * h * s)
+
+def num(x):
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return 0.0
+
+def implied_strike(s, tl, vol, mid):
+    if tl <= 0 or not 0.01 < mid < 0.99:
+        return None
+    sd = vol * math.sqrt(tl / 31536000)
+    return s * math.exp(-(NormalDist().inv_cdf(mid) * sd + 0.5 * sd * sd))
 
 def spot(sym):
     return float(requests.get(SPOT.format(sym), timeout=5).json()["data"]["amount"])
@@ -113,7 +126,7 @@ def main():
                 wins[mid] = Win(mid, tag, end_ms, px)
             w = wins[mid]
             st = ob["stats"]
-            bb, ba = float(st["best_bid_price"]), float(st["best_ask_price"])
+            bb, ba = num(st.get("best_bid_price")), num(st.get("best_ask_price"))
             if tl < a.pull or bb <= 0 or ba <= 0 or ba <= bb:
                 if now - last_status.get(mid, 0) > a.status:
                     last_status[mid] = now
@@ -141,8 +154,10 @@ def main():
             w.qa = qa if qa <= 0.99 else None
             if now - last_status.get(mid, 0) > a.status:
                 last_status[mid] = now
-                log.info("%s mid=%s tl=%.0fs spot=%.2f strike=%.2f book=%.2f/%.2f fair=%.3f quotes=%s/%s inv=%s perp_qty=%.5f",
-                         tag, mid, tl, px, w.strike, bb, ba, f + a.skew * w.inv, w.qb, w.qa, w.inv, w.qty)
+                ik = implied_strike(px, tl, vol, (bb + ba) / 2)
+                log.info("%s mid=%s tl=%.0fs spot=%.2f strike=%.2f book=%.2f/%.2f fair=%.3f impl_strike=%s quotes=%s/%s inv=%s perp_qty=%.5f",
+                         tag, mid, tl, px, w.strike, bb, ba, f + a.skew * w.inv,
+                         "n/a" if ik is None else "%.2f(%+.2f)" % (ik, ik - w.strike), w.qb, w.qa, w.inv, w.qty)
             if a.hedge and tl > a.hedge_stop:
                 target = -w.inv * delta(px, w.strike, tl, vol) * px
                 cur_not = w.qty * px
