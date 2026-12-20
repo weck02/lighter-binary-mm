@@ -31,7 +31,15 @@ def implied_strike(s, tl, vol, mid):
     return s * math.exp(-(NormalDist().inv_cdf(mid) * sd + 0.5 * sd * sd))
 
 def get(path, params):
-    return requests.get(BASE + path, params=params, timeout=5).json()
+    r = requests.get(BASE + path, params=params, timeout=5)
+    try:
+        j = r.json()
+    except ValueError:
+        log.info("api %s http=%s non-json body=%r", path, r.status_code, r.text[:120])
+        return {}
+    if r.status_code != 200 or j.get("code") not in (200, None):
+        log.info("api %s http=%s code=%s msg=%s", path, r.status_code, j.get("code"), j.get("message"))
+    return j
 
 def events(tag):
     r = get("/events", {"active": "true", "tag": tag, "sort": "start_at", "order": "asc", "limit": 3})
@@ -43,13 +51,13 @@ def candles(sym, dur, t0, t1):
     return r.get("candles", [])
 
 def price_now(sym, dur, now):
-    cs = candles(sym, dur, now - 10, now + 1)
+    cs = candles(sym, dur, now - 120, now + 1)
     if not cs:
         return None, None
     return float(cs[-1]["close"]), cs[-1]["timestamp"]
 
 def price_at(sym, dur, ts):
-    cs = [c for c in candles(sym, dur, ts - 5, ts + 1) if c["timestamp"] <= ts]
+    cs = [c for c in candles(sym, dur, ts - 120, ts + 1) if c["timestamp"] <= ts]
     return float(cs[-1]["close"]) if cs else None
 
 class Win:
