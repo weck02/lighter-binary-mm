@@ -1,9 +1,9 @@
-import csv, math, time, argparse, datetime as dt
+import csv, math, time, argparse, logging, datetime as dt
 import requests
 
 BASE = "https://mainnet.zklighter.elliot.ai/api/v1"
 SPOT = "https://api.coinbase.com/v2/prices/{}-USD/spot"
-TAGS = ["btc-updown-15m", "eth-updown-15m"]
+log = logging.getLogger("paper")
 VOL = {"BTC": 0.45, "ETH": 0.60}
 
 def ncdf(x):
@@ -49,22 +49,33 @@ def main():
     ap.add_argument("--hedge", type=int, default=1)
     ap.add_argument("--poll", type=float, default=2.0)
     ap.add_argument("--max-start-lag", type=int, default=15)
+    ap.add_argument("--tags", default="btc-updown-15m,eth-updown-15m")
+    ap.add_argument("--window", type=int, default=900)
+    ap.add_argument("--hedge-stop", type=int, default=60)
+    ap.add_argument("--prefix", default="paper")
+    ap.add_argument("--status", type=float, default=10.0)
     a = ap.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
+    tags = [t.strip() for t in a.tags.split(",") if t.strip()]
+    log.info("start tags=%s window=%ss edge=%s size=%s max_inv=%s skew=%s hedge=%s thr=%s slip=%s pull=%s hedge_stop=%s",
+             tags, a.window, a.edge, a.size, a.max_inv, a.skew, a.hedge, a.hedge_thr, a.slip, a.pull, a.hedge_stop)
+    last_status = {}
+    last_empty = {}
     wins = {}
     done = set()
     total = 0.0
-    tf = open("paper_trades.csv", "a", newline="")
-    wf = open("paper_windows.csv", "a", newline="")
+    tf = open(a.prefix + "_trades.csv", "a", newline="")
+    wf = open(a.prefix + "_windows.csv", "a", newline="")
     tw, ww = csv.writer(tf), csv.writer(wf)
     while True:
         now = time.time()
-        for tag in TAGS:
+        for tag in tags:
             sym = tag.split("-")[0].upper()
             try:
                 evs = events(tag)
                 px = spot(sym)
             except Exception as e:
-                print("error:", e, flush=True)
+                log.info("%s error: %s", tag, e)
                 continue
             for w in list(wins.values()):
                 if w.tag == tag and now * 1000 >= w.end_ms:
@@ -76,11 +87,16 @@ def main():
                     total += pnl
                     ww.writerow([dt.datetime.utcnow().isoformat(), tag, w.mid, w.strike, sT, w.inv, w.fills, round(pnl, 4), round(total, 4)])
                     wf.flush()
-                    print("window", tag, w.mid, "inv", w.inv, "fills", w.fills, "pnl %.3f total %.3f" % (pnl, total), flush=True)
+                    log.info("%s CLOSE mid=%s strike=%.2f close=%.2f result=%s inv=%s fills=%s opt_cash=%.3f payout=%.3f perp_qty=%.5f perp_pnl=%.3f pnl=%.3f total=%.3f",
+                             tag, w.mid, w.strike, sT, "UP" if sT > w.strike else "DOWN", w.inv, w.fills, w.cash, pay,
+                             w.qty, pnl - w.cash - pay, pnl, total)
                     del wins[w.mid]
                     done.add(w.mid)
             cur = [e for e in evs if e["order_books"] and e["order_books"][0]["end_timestamp"] > now * 1000]
             if not cur:
+                if now - last_empty.get(tag, 0) > 30:
+                    last_empty[tag] = now
+                    log.info("%s no active events returned (events=%d) - check the tag", tag, len(evs))
                 continue
             ob = cur[0]["order_books"][0]
             mid, end_ms = ob["market_id"], ob["end_timestamp"]
@@ -88,27 +104,34 @@ def main():
                 continue
             tl = end_ms / 1000 - now
             if mid not in wins:
-                lag = 900 - tl
+                lag = a.window - tl
                 if lag > a.max_start_lag:
+                    log.info("%s SKIP mid=%s joined %.0fs after start, strike unknown", tag, mid, lag)
                     done.add(mid)
                     continue
+                log.info("%s OPEN mid=%s strike=%.2f end_in=%.0fs", tag, mid, px, tl)
                 wins[mid] = Win(mid, tag, end_ms, px)
             w = wins[mid]
             st = ob["stats"]
             bb, ba = float(st["best_bid_price"]), float(st["best_ask_price"])
             if tl < a.pull or bb <= 0 or ba <= 0 or ba <= bb:
+                if now - last_status.get(mid, 0) > a.status:
+                    last_status[mid] = now
+                    log.info("%s mid=%s tl=%.0fs idle (bid=%s ask=%s)", tag, mid, tl, bb, ba)
                 continue
             vol = VOL[sym]
             if w.qb is not None and ba <= w.qb and w.inv < a.max_inv:
                 w.cash -= w.qb * a.size
                 w.inv += a.size
                 w.fills += 1
+                log.info("%s FILL BUY %s @ %.2f (book ask %.2f) inv=%s spot=%.2f", tag, a.size, w.qb, ba, w.inv, px)
                 tw.writerow([dt.datetime.utcnow().isoformat(), tag, mid, "BUY", w.qb, a.size, px])
                 tf.flush()
             elif w.qa is not None and bb >= w.qa and w.inv > -a.max_inv:
                 w.cash += w.qa * a.size
                 w.inv -= a.size
                 w.fills += 1
+                log.info("%s FILL SELL %s @ %.2f (book bid %.2f) inv=%s spot=%.2f", tag, a.size, w.qa, bb, w.inv, px)
                 tw.writerow([dt.datetime.utcnow().isoformat(), tag, mid, "SELL", w.qa, a.size, px])
                 tf.flush()
             f = fair(px, w.strike, tl, vol) - a.skew * w.inv
@@ -116,11 +139,16 @@ def main():
             qa = round(max(ba, f + a.edge), 2)
             w.qb = qb if qb >= 0.01 else None
             w.qa = qa if qa <= 0.99 else None
-            if a.hedge and tl > 60:
+            if now - last_status.get(mid, 0) > a.status:
+                last_status[mid] = now
+                log.info("%s mid=%s tl=%.0fs spot=%.2f strike=%.2f book=%.2f/%.2f fair=%.3f quotes=%s/%s inv=%s perp_qty=%.5f",
+                         tag, mid, tl, px, w.strike, bb, ba, f + a.skew * w.inv, w.qb, w.qa, w.inv, w.qty)
+            if a.hedge and tl > a.hedge_stop:
                 target = -w.inv * delta(px, w.strike, tl, vol) * px
                 cur_not = w.qty * px
                 if abs(target - cur_not) > a.hedge_thr:
                     d = target - cur_not
+                    log.info("%s HEDGE notional %.0f -> %.0f (trade %.0f) spot=%.2f", tag, cur_not, target, d, px)
                     w.qty += d / px
                     w.pcash -= d + abs(d) * a.slip
         time.sleep(a.poll)
