@@ -240,32 +240,50 @@ def main():
     ap.add_argument("--queue", type=float, default=10.0)
     ap.add_argument("--latency", type=float, default=0.3)
     ap.add_argument("--snap-secs", type=float, default=300.0)
+    ap.add_argument("--px-source", default="perp")
+    ap.add_argument("--perp-field", default="mark")
+    ap.add_argument("--basis-tau", type=float, default=300.0)
+    ap.add_argument("--settle-delay", type=float, default=3.0)
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
     tags = [t.strip() for t in a.tags.split(",") if t.strip()]
     series = sorted({(t.split("-")[0].lower(), t.split("-")[-1]) for t in tags})
     FEED = Feed(series)
     FEED.start()
-    log.info("start v3 websocket tags=%s edge=%s size=%s max_inv=%s skew=%s hedge=%s thr=%s slip=%s pull=%s hedge_stop=%s",
-             tags, a.edge, a.size, a.max_inv, a.skew, a.hedge, a.hedge_thr, a.slip, a.pull, a.hedge_stop)
+    log.info("start v4 lighter-only px_source=%s tags=%s edge=%s size=%s max_inv=%s skew=%s hedge=%s thr=%s slip=%s pull=%s hedge_stop=%s",
+             a.px_source, tags, a.edge, a.size, a.max_inv, a.skew, a.hedge, a.hedge_thr, a.slip, a.pull, a.hedge_stop)
     last_status, last_empty, last_rest = {}, {}, {}
     evc = {}
     wins, done = {}, set()
     total = 0.0
     tf = open(a.prefix + "_trades.csv", "a", newline="")
     wf = open(a.prefix + "_windows.csv", "a", newline="")
-    bpath = a.prefix + "_book2.csv"
+    bpath = a.prefix + "_book3.csv"
     new_book = not os.path.exists(bpath) or os.path.getsize(bpath) == 0
     bf = open(bpath, "a", newline="")
     tw, ww, bw = csv.writer(tf), csv.writer(wf), csv.writer(bf)
     if new_book:
-        bw.writerow(["ts_utc", "tag", "mid", "since", "px", "px_ts", "strike", "bid", "ask", "fair", "qb", "qa", "inv", "perp_mark", "perp_index", "perp_last", "perp_ts"])
+        bw.writerow(["ts_utc", "tag", "mid", "since", "px", "px_ts", "strike", "bid", "ask", "fair", "qb", "qa", "inv", "perp_mark", "perp_index", "perp_last", "perp_ts", "px_candle", "candle_ts", "basis_bp"])
     last_snap = {}
+    basis = {}
+    fidx = {"mark": 1, "index": 2, "last": 3}[a.perp_field]
     while True:
         now = time.time()
         for tag in tags:
             sym, dur = tag.split("-")[0].upper(), tag.split("-")[-1]
-            px, pts = FEED.last(sym, dur)
+            px_c, pts_c = FEED.last(sym, dur)
+            px, pts = px_c, pts_c
+            pp = FEED.get_perp(sym)
+            if px_c is not None and pp[fidx] > 0 and now - pp[0] < 5 and now - pts_c < 10:
+                raw_bp = (pp[fidx] / px_c - 1) * 1e4
+                prev = basis.get(sym)
+                if prev is None:
+                    basis[sym] = (raw_bp, now)
+                else:
+                    al = 1 - math.exp(-max(now - prev[1], 0.0) / a.basis_tau)
+                    basis[sym] = (prev[0] + al * (raw_bp - prev[0]), now)
+            if a.px_source == "perp" and px_c is not None and sym in basis and pp[fidx] > 0 and now - pp[0] < 5:
+                px, pts = pp[fidx] / (1 + basis[sym][0] / 1e4), pp[0]
             if px is None:
                 if now - last_empty.get(tag + "c", 0) > 30:
                     last_empty[tag + "c"] = now
@@ -284,7 +302,7 @@ def main():
                     log.info("%s events error: %s", tag, e)
                 live = [e for e in evc[tag][1] if e.get("order_books") and e["start_at"] <= now * 1000 < e["end_at"]]
             for w in list(wins.values()):
-                if w.tag != tag or now * 1000 < w.end_ms:
+                if w.tag != tag or now * 1000 < w.end_ms + a.settle_delay * 1000:
                     continue
                 sT = FEED.at(sym, dur, int(w.end_ms / 1000))
                 if sT is None:
@@ -329,7 +347,7 @@ def main():
                         last_status["s%s" % mid] = now
                         log.info("%s mid=%s start price not available yet", tag, mid)
                     continue
-                log.info("%s OPEN mid=%s strike=%.2f (chainlink at start) joined %.0fs after start, end_in=%.0fs",
+                log.info("%s OPEN mid=%s strike=%.2f (up_down_candle at start) joined %.0fs after start, end_in=%.0fs",
                          tag, mid, k, now - start_s, tl)
                 wins[mid] = Win(mid, tag, end_ms, start_s, k)
                 FEED.sub_trade(mid)
@@ -343,8 +361,7 @@ def main():
             fraw = fair(px, w.strike, tl, vol)
             if two_sided and (since <= a.snap_secs or now - last_snap.get(mid, 0) >= 10):
                 last_snap[mid] = now
-                pp = FEED.get_perp(sym)
-                bw.writerow([dt.datetime.utcnow().isoformat(), tag, mid, round(since, 2), px, pts, w.strike, bb, ba, round(fraw, 4), w.qb, w.qa, w.inv, pp[1], pp[2], pp[3], round(pp[0], 2)])
+                bw.writerow([dt.datetime.utcnow().isoformat(), tag, mid, round(since, 2), px, round(pts, 2), w.strike, bb, ba, round(fraw, 4), w.qb, w.qa, w.inv, pp[1], pp[2], pp[3], round(pp[0], 2), px_c, pts_c, round(basis[sym][0], 3) if sym in basis else ""])
                 bf.flush()
             reason = None
             if tl < a.pull:

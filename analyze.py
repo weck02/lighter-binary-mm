@@ -15,7 +15,7 @@ def implied_px(k, tl, vol, mid):
     return k * math.exp(ND.inv_cdf(mid) * sd + 0.5 * sd * sd)
 
 def load(prefix):
-    b = pd.read_csv(prefix + "_book2.csv")
+    b = pd.read_csv(prefix + "_book3.csv")
     w = pd.read_csv(prefix + "_windows.csv", header=None,
                     names=["ts", "tag", "mid", "strike_w", "settle", "inv", "fills", "pnl", "total"])
     w["up"] = (w["settle"] >= w["strike_w"]).astype(int)
@@ -57,7 +57,7 @@ def main(prefix):
     print("\nImplied underlying price from book mid vs reference prices (bps, mid 0.05-0.95)")
     c = b[(b["bmid"] > 0.05) & (b["bmid"] < 0.95) & (b["tl"] > 20)].copy()
     c["imp"] = [implied_px(r.strike, r.tl, VOL[r.asset], r.bmid) for r in c.itertuples()]
-    refs = {"chainlink_px": "px", "perp_mark": "perp_mark", "perp_index": "perp_index", "perp_last": "perp_last"}
+    refs = {"bot_px": "px", "candle_px": "px_candle", "perp_mark": "perp_mark", "perp_index": "perp_index", "perp_last": "perp_last"}
     res = []
     for name, col in refs.items():
         d = c[c[col] > 0]
@@ -67,7 +67,7 @@ def main(prefix):
         res.append((name, len(d), e.mean(), e.abs().mean(), math.sqrt((e ** 2).mean())))
     print(pd.DataFrame(res, columns=["ref", "n", "mean_bps", "mae_bps", "rmse_bps"]).round(2).to_string(index=False))
 
-    print("\nLead/lag: corr(d implied(t), d ref(t+lag)) over 1s bins; positive lag = ref leads")
+    print("\nLead/lag: corr(d implied(t), d ref(t+lag)) over 1s bins; positive lag = implied (book) leads, ref follows; negative lag = ref leads")
     c["sec"] = c["ts"].dt.floor("s")
     res = []
     for lag in range(-5, 6):
@@ -88,8 +88,11 @@ def main(prefix):
         res.append(row)
     print(pd.DataFrame(res).round(3).to_string(index=False))
 
-    print("\nChainlink candle age at snapshot (s):")
-    print((b["ts"].astype("int64") // 10**9 - b["px_ts"]).describe().round(2).to_string())
+    print("\nAge of bot price at snapshot (s):")
+    epoch = (b["ts"] - pd.Timestamp("1970-01-01")).dt.total_seconds()
+    print((epoch - b["px_ts"]).describe().round(2).to_string())
+    print("\nBasis perp vs candle (bps):")
+    print(b["basis_bp"].describe().round(2).to_string())
 
 if __name__ == "__main__":
     main(sys.argv[1] if len(sys.argv) > 1 else "paper")
