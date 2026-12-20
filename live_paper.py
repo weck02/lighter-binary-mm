@@ -62,6 +62,9 @@ class Feed:
         self.lock = threading.Lock()
         self.last_msg = 0.0
         self.nmsg = 0
+        self.ws = None
+        self.trade_subs = set()
+        self.trades = {}
 
     def start(self):
         threading.Thread(target=self.run, daemon=True).start()
@@ -77,11 +80,50 @@ class Feed:
                 log.info("ws exception: %s", e)
             time.sleep(3)
 
+    def sub_trade(self, mid):
+        self.trade_subs.add(mid)
+        try:
+            if self.ws is not None:
+                self.ws.send(json.dumps({"type": "subscribe", "channel": "trade/%s" % mid}))
+        except Exception as e:
+            log.info("trade subscribe error: %s", e)
+
+    def unsub_trade(self, mid):
+        self.trade_subs.discard(mid)
+        with self.lock:
+            self.trades.pop(mid, None)
+        try:
+            if self.ws is not None:
+                self.ws.send(json.dumps({"type": "unsubscribe", "channel": "trade/%s" % mid}))
+        except Exception as e:
+            log.info("trade unsubscribe error: %s", e)
+
+    def pop_trades(self, mid):
+        with self.lock:
+            out = self.trades.get(mid, [])
+            self.trades[mid] = []
+        return out
+
+    def handle_trades(self, ts):
+        now = time.time()
+        with self.lock:
+            for t in ts:
+                try:
+                    if t.get("type", "trade") != "trade":
+                        continue
+                    mid = int(t["market_id"])
+                    self.trades.setdefault(mid, []).append((now, float(t["price"]), float(t["size"]), not bool(t["is_maker_ask"])))
+                except (KeyError, TypeError, ValueError):
+                    continue
+
     def on_open(self, ws):
+        self.ws = ws
         ws.send(json.dumps({"type": "subscribe", "channel": "bo_market_stats/all"}))
         for sym, dur in self.series:
             ws.send(json.dumps({"type": "subscribe", "channel": "up_down_candle/%s/%s/1s" % (sym, dur)}))
-        log.info("ws connected, subscribed bo_market_stats/all and %s", self.series)
+        for mid in list(self.trade_subs):
+            ws.send(json.dumps({"type": "subscribe", "channel": "trade/%s" % mid}))
+        log.info("ws connected, subscribed bo_market_stats/all, %s and trades %s", self.series, sorted(self.trade_subs))
 
     def on_message(self, ws, raw):
         try:
@@ -97,6 +139,8 @@ class Feed:
             self.handle_stats(m["bo_market_stats"])
         if "candles" in m:
             self.handle_candles(m["candles"])
+        if "trades" in m and not str(m.get("type", "")).startswith("subscribed"):
+            self.handle_trades(m["trades"])
 
     def handle_stats(self, o):
         if not isinstance(o, dict):
@@ -149,6 +193,9 @@ class Win:
         self.fills = 0
         self.qb = None
         self.qa = None
+        self.qb_t = self.qa_t = 0.0
+        self.qb_vol = self.qa_vol = 0.0
+        self.qb_left = self.qa_left = 0.0
 
 def main():
     global FEED
@@ -169,6 +216,12 @@ def main():
     ap.add_argument("--prefix", default="paper")
     ap.add_argument("--status", type=float, default=10.0)
     ap.add_argument("--events-every", type=float, default=20.0)
+    ap.add_argument("--warmup", type=float, default=15.0)
+    ap.add_argument("--max-disagree", type=float, default=0.10)
+    ap.add_argument("--fill-model", default="trade")
+    ap.add_argument("--queue", type=float, default=10.0)
+    ap.add_argument("--latency", type=float, default=0.3)
+    ap.add_argument("--snap-secs", type=float, default=60.0)
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
     tags = [t.strip() for t in a.tags.split(",") if t.strip()]
@@ -183,7 +236,9 @@ def main():
     total = 0.0
     tf = open(a.prefix + "_trades.csv", "a", newline="")
     wf = open(a.prefix + "_windows.csv", "a", newline="")
-    tw, ww = csv.writer(tf), csv.writer(wf)
+    bf = open(a.prefix + "_book.csv", "a", newline="")
+    tw, ww, bw = csv.writer(tf), csv.writer(wf), csv.writer(bf)
+    last_snap = {}
     while True:
         now = time.time()
         for tag in tags:
@@ -225,6 +280,7 @@ def main():
                 log.info("%s CLOSE mid=%s strike=%.2f settle=%.2f result=%s inv=%s fills=%s opt_cash=%.3f payout=%.3f perp_qty=%.5f perp_pnl=%.3f pnl=%.3f total=%.3f",
                          tag, w.mid, w.strike, sT, "UP" if sT >= w.strike else "DOWN", w.inv, w.fills, w.cash, pay,
                          w.qty, pnl - w.cash - pay, pnl, total)
+                FEED.unsub_trade(w.mid)
                 del wins[w.mid]
                 done.add(w.mid)
             if not live:
@@ -240,7 +296,7 @@ def main():
             tl = end_ms / 1000 - now
             if mid not in wins:
                 k = FEED.at(sym, dur, start_s)
-                if k is None and now - last_rest.get(mid, 0) > 5:
+                if k is None and now - last_rest.get(mid, 0) > 10:
                     last_rest[mid] = now
                     try:
                         k = rest_price_at(sym, dur, start_s)
@@ -254,40 +310,102 @@ def main():
                 log.info("%s OPEN mid=%s strike=%.2f (chainlink at start) joined %.0fs after start, end_in=%.0fs",
                          tag, mid, k, now - start_s, tl)
                 wins[mid] = Win(mid, tag, end_ms, start_s, k)
+                FEED.sub_trade(mid)
             w = wins[mid]
             st = FEED.book(mid) or {}
             bb, ba = num(st.get("best_bid_price")), num(st.get("best_ask_price"))
-            if tl < a.pull or bb <= 0 or ba <= 0 or ba <= bb:
+            trs = FEED.pop_trades(mid)
+            since = now - start_s
+            two_sided = bb > 0 and ba > 0 and ba > bb
+            vol = VOL[sym]
+            fraw = fair(px, w.strike, tl, vol)
+            if two_sided and (since <= a.snap_secs or now - last_snap.get(mid, 0) >= 10):
+                last_snap[mid] = now
+                bw.writerow([dt.datetime.utcnow().isoformat(), tag, mid, round(since, 1), px, w.strike, bb, ba, round(fraw, 4), w.qb, w.qa, w.inv])
+                bf.flush()
+            reason = None
+            if tl < a.pull:
+                reason = "pull"
+            elif not two_sided:
+                reason = "one-sided"
+            elif since < a.warmup:
+                reason = "warmup"
+            elif abs(fraw - (bb + ba) / 2) > a.max_disagree:
+                reason = "disagree"
+            if reason:
+                w.qb = w.qa = None
                 if now - last_status.get(mid, 0) > a.status:
                     last_status[mid] = now
-                    log.info("%s mid=%s tl=%.0fs idle (bid=%s ask=%s) ws_age=%.0fs", tag, mid, tl, bb, ba, now - FEED.last_msg)
-                continue
-            vol = VOL[sym]
-            if w.qb is not None and ba <= w.qb and w.inv < a.max_inv:
-                w.cash -= w.qb * a.size
-                w.inv += a.size
-                w.fills += 1
-                log.info("%s FILL BUY %s @ %.2f (book ask %.2f) inv=%s px=%.2f", tag, a.size, w.qb, ba, w.inv, px)
-                tw.writerow([dt.datetime.utcnow().isoformat(), tag, mid, "BUY", w.qb, a.size, px])
-                tf.flush()
-            elif w.qa is not None and bb >= w.qa and w.inv > -a.max_inv:
-                w.cash += w.qa * a.size
-                w.inv -= a.size
-                w.fills += 1
-                log.info("%s FILL SELL %s @ %.2f (book bid %.2f) inv=%s px=%.2f", tag, a.size, w.qa, bb, w.inv, px)
-                tw.writerow([dt.datetime.utcnow().isoformat(), tag, mid, "SELL", w.qa, a.size, px])
-                tf.flush()
-            f = fair(px, w.strike, tl, vol) - a.skew * w.inv
-            qb = round(min(bb, f - a.edge), 2)
-            qa = round(max(ba, f + a.edge), 2)
-            w.qb = qb if qb >= 0.01 else None
-            w.qa = qa if qa <= 0.99 else None
-            if now - last_status.get(mid, 0) > a.status:
-                last_status[mid] = now
-                ik = implied_strike(px, tl, vol, (bb + ba) / 2)
-                log.info("%s mid=%s tl=%.0fs px=%.2f(age %.0fs) strike=%.2f book=%.2f/%.2f fair=%.3f impl_strike=%s quotes=%s/%s inv=%s perp_qty=%.5f ws_age=%.0fs",
-                         tag, mid, tl, px, now - pts, w.strike, bb, ba, f + a.skew * w.inv,
-                         "n/a" if ik is None else "%.2f(%+.2f)" % (ik, ik - w.strike), w.qb, w.qa, w.inv, w.qty, now - FEED.last_msg)
+                    log.info("%s mid=%s tl=%.0fs NOQUOTE(%s) book=%.2f/%.2f fair=%.3f px=%.2f strike=%.2f inv=%s ws_age=%.0fs",
+                             tag, mid, tl, reason, bb, ba, fraw, px, w.strike, w.inv, now - FEED.last_msg)
+            else:
+                for rt, tp, tsz, taker_sells in trs:
+                    if a.fill_model != "trade":
+                        break
+                    if taker_sells and w.qb is not None and rt >= w.qb_t + a.latency and w.inv < a.max_inv:
+                        if tp < w.qb - 1e-9:
+                            avail = tsz
+                        elif abs(tp - w.qb) < 1e-9:
+                            w.qb_vol += tsz
+                            avail = min(tsz, max(0.0, w.qb_vol - a.queue))
+                        else:
+                            avail = 0.0
+                        q = min(avail, w.qb_left, a.max_inv - w.inv)
+                        if q > 0:
+                            w.cash -= w.qb * q
+                            w.inv += q
+                            w.fills += 1
+                            w.qb_left -= q
+                            log.info("%s FILL BUY %.2f @ %.2f (trade px %.2f size %.2f) inv=%.2f px=%.2f", tag, q, w.qb, tp, tsz, w.inv, px)
+                            tw.writerow([dt.datetime.utcnow().isoformat(), tag, mid, "BUY", w.qb, q, px, tp])
+                            tf.flush()
+                            if w.qb_left <= 1e-9:
+                                w.qb_t, w.qb_vol, w.qb_left = now, 0.0, a.size
+                    elif (not taker_sells) and w.qa is not None and rt >= w.qa_t + a.latency and w.inv > -a.max_inv:
+                        if tp > w.qa + 1e-9:
+                            avail = tsz
+                        elif abs(tp - w.qa) < 1e-9:
+                            w.qa_vol += tsz
+                            avail = min(tsz, max(0.0, w.qa_vol - a.queue))
+                        else:
+                            avail = 0.0
+                        q = min(avail, w.qa_left, a.max_inv + w.inv)
+                        if q > 0:
+                            w.cash += w.qa * q
+                            w.inv -= q
+                            w.fills += 1
+                            w.qa_left -= q
+                            log.info("%s FILL SELL %.2f @ %.2f (trade px %.2f size %.2f) inv=%.2f px=%.2f", tag, q, w.qa, tp, tsz, w.inv, px)
+                            tw.writerow([dt.datetime.utcnow().isoformat(), tag, mid, "SELL", w.qa, q, px, tp])
+                            tf.flush()
+                            if w.qa_left <= 1e-9:
+                                w.qa_t, w.qa_vol, w.qa_left = now, 0.0, a.size
+                if a.fill_model == "touch":
+                    if w.qb is not None and ba <= w.qb and w.inv < a.max_inv:
+                        w.cash -= w.qb * a.size
+                        w.inv += a.size
+                        w.fills += 1
+                        log.info("%s FILL BUY(touch) %s @ %.2f (book ask %.2f) inv=%s px=%.2f", tag, a.size, w.qb, ba, w.inv, px)
+                    elif w.qa is not None and bb >= w.qa and w.inv > -a.max_inv:
+                        w.cash += w.qa * a.size
+                        w.inv -= a.size
+                        w.fills += 1
+                        log.info("%s FILL SELL(touch) %s @ %.2f (book bid %.2f) inv=%s px=%.2f", tag, a.size, w.qa, bb, w.inv, px)
+                f = fraw - a.skew * w.inv
+                qb = round(min(bb, f - a.edge), 2)
+                qa = round(max(ba, f + a.edge), 2)
+                nqb = qb if (qb >= 0.01 and w.inv < a.max_inv) else None
+                nqa = qa if (qa <= 0.99 and w.inv > -a.max_inv) else None
+                if nqb != w.qb:
+                    w.qb, w.qb_t, w.qb_vol, w.qb_left = nqb, now, 0.0, a.size
+                if nqa != w.qa:
+                    w.qa, w.qa_t, w.qa_vol, w.qa_left = nqa, now, 0.0, a.size
+                if now - last_status.get(mid, 0) > a.status:
+                    last_status[mid] = now
+                    ik = implied_strike(px, tl, vol, (bb + ba) / 2)
+                    log.info("%s mid=%s tl=%.0fs px=%.2f(age %.0fs) strike=%.2f book=%.2f/%.2f fair=%.3f impl_strike=%s quotes=%s/%s inv=%.2f perp_qty=%.5f ws_age=%.0fs",
+                             tag, mid, tl, px, now - pts, w.strike, bb, ba, fraw,
+                             "n/a" if ik is None else "%.2f(%+.2f)" % (ik, ik - w.strike), w.qb, w.qa, w.inv, w.qty, now - FEED.last_msg)
             if a.hedge and (tl > a.hedge_stop or (w.inv == 0 and w.qty)):
                 target = -w.inv * delta(px, w.strike, tl, vol) * px
                 cur_not = w.qty * px
