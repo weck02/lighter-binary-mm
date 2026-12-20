@@ -1,4 +1,4 @@
-import csv, math, time, json, argparse, logging, threading, datetime as dt
+import csv, os, math, time, json, argparse, logging, threading, datetime as dt
 from collections import deque
 from statistics import NormalDist
 import requests
@@ -65,6 +65,7 @@ class Feed:
         self.ws = None
         self.trade_subs = set()
         self.trades = {}
+        self.perp = {}
 
     def start(self):
         threading.Thread(target=self.run, daemon=True).start()
@@ -119,6 +120,7 @@ class Feed:
     def on_open(self, ws):
         self.ws = ws
         ws.send(json.dumps({"type": "subscribe", "channel": "bo_market_stats/all"}))
+        ws.send(json.dumps({"type": "subscribe", "channel": "market_stats/all"}))
         for sym, dur in self.series:
             ws.send(json.dumps({"type": "subscribe", "channel": "up_down_candle/%s/%s/1s" % (sym, dur)}))
         for mid in list(self.trade_subs):
@@ -137,6 +139,8 @@ class Feed:
         self.nmsg += 1
         if "bo_market_stats" in m:
             self.handle_stats(m["bo_market_stats"])
+        if "market_stats" in m:
+            self.handle_perp(m["market_stats"])
         if "candles" in m:
             self.handle_candles(m["candles"])
         if "trades" in m and not str(m.get("type", "")).startswith("subscribed"):
@@ -150,6 +154,20 @@ class Feed:
             for v in items:
                 if isinstance(v, dict) and "market_id" in v:
                     self.stats[int(v["market_id"])] = v
+
+    def handle_perp(self, o):
+        if not isinstance(o, dict):
+            return
+        items = [o] if "symbol" in o else list(o.values())
+        now = time.time()
+        with self.lock:
+            for v in items:
+                if isinstance(v, dict) and v.get("symbol") in ("BTC", "ETH"):
+                    self.perp[v["symbol"]] = (now, num(v.get("mark_price")), num(v.get("index_price")), num(v.get("last_trade_price")))
+
+    def get_perp(self, sym):
+        with self.lock:
+            return self.perp.get(sym, (0.0, 0.0, 0.0, 0.0))
 
     def handle_candles(self, cs):
         with self.lock:
@@ -221,7 +239,7 @@ def main():
     ap.add_argument("--fill-model", default="trade")
     ap.add_argument("--queue", type=float, default=10.0)
     ap.add_argument("--latency", type=float, default=0.3)
-    ap.add_argument("--snap-secs", type=float, default=60.0)
+    ap.add_argument("--snap-secs", type=float, default=300.0)
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
     tags = [t.strip() for t in a.tags.split(",") if t.strip()]
@@ -236,8 +254,12 @@ def main():
     total = 0.0
     tf = open(a.prefix + "_trades.csv", "a", newline="")
     wf = open(a.prefix + "_windows.csv", "a", newline="")
-    bf = open(a.prefix + "_book.csv", "a", newline="")
+    bpath = a.prefix + "_book2.csv"
+    new_book = not os.path.exists(bpath) or os.path.getsize(bpath) == 0
+    bf = open(bpath, "a", newline="")
     tw, ww, bw = csv.writer(tf), csv.writer(wf), csv.writer(bf)
+    if new_book:
+        bw.writerow(["ts_utc", "tag", "mid", "since", "px", "px_ts", "strike", "bid", "ask", "fair", "qb", "qa", "inv", "perp_mark", "perp_index", "perp_last", "perp_ts"])
     last_snap = {}
     while True:
         now = time.time()
@@ -321,7 +343,8 @@ def main():
             fraw = fair(px, w.strike, tl, vol)
             if two_sided and (since <= a.snap_secs or now - last_snap.get(mid, 0) >= 10):
                 last_snap[mid] = now
-                bw.writerow([dt.datetime.utcnow().isoformat(), tag, mid, round(since, 1), px, w.strike, bb, ba, round(fraw, 4), w.qb, w.qa, w.inv])
+                pp = FEED.get_perp(sym)
+                bw.writerow([dt.datetime.utcnow().isoformat(), tag, mid, round(since, 2), px, pts, w.strike, bb, ba, round(fraw, 4), w.qb, w.qa, w.inv, pp[1], pp[2], pp[3], round(pp[0], 2)])
                 bf.flush()
             reason = None
             if tl < a.pull:
